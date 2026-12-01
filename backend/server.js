@@ -1,17 +1,22 @@
+require('dotenv').config();
 
 const express = require('express');
 const cors = require('cors');
 const http = require('http');
 const crypto = require('crypto');
+const mongoose = require('mongoose');
+const bcrypt = require('bcryptjs');
 const { Server } = require('socket.io');
+
+const RescuerRequest = require('./models/RescuerRequest');
 
 const app = express();
 const server = http.createServer(app);
 
 const io = new Server(server, {
   cors: {
-    origin: "*",
-    methods: ["GET", "POST"]
+    origin: '*',
+    methods: ['GET', 'POST']
   }
 });
 
@@ -19,11 +24,29 @@ app.use(cors());
 app.use(express.json());
 
 // ============================================
+// MONGODB ATLAS CONNECTION
+// ============================================
+
+async function connectDatabase() {
+  try {
+    if (!process.env.MONGODB_URI) {
+      throw new Error('MONGODB_URI is missing in backend/.env');
+    }
+
+    await mongoose.connect(process.env.MONGODB_URI);
+
+    console.log('MongoDB Atlas Connected Successfully!');
+  } catch (error) {
+    console.error('MongoDB Connection Failed:', error.message);
+    throw error;
+  }
+}
+
+// ============================================
 // IN-MEMORY STORAGE
 // ============================================
 
-const sosData = []
-
+const sosData = [];
 
 const rescuers = [
   { id: 'rescuer_1', name: 'Rescuer One', phone: '555-0101' },
@@ -107,6 +130,318 @@ function decryptAES256(encryptedText) {
     decipher.final()
   ]).toString('utf8');
 }
+
+// ============================================
+// POST /rescuer/register-request
+// NEW RESCUER REGISTRATION REQUEST
+// ============================================
+
+app.post('/rescuer/register-request', async (req, res) => {
+  try {
+    const { name, userId, phone, password } = req.body;
+
+    if (!name || !userId || !phone || !password) {
+      return res.status(400).json({
+        success: false,
+        message: 'All fields are required'
+      });
+    }
+
+    const cleanName = String(name).trim();
+    const cleanUserId = String(userId).trim().toUpperCase();
+    const cleanPhone = String(phone).trim();
+
+    if (cleanName.length < 2 || cleanName.length > 60) {
+      return res.status(400).json({
+        success: false,
+        message: 'Name must contain 2 to 60 characters'
+      });
+    }
+
+    if (!/^[A-Z0-9_]{4,20}$/.test(cleanUserId)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid User ID format'
+      });
+    }
+
+    if (!/^[0-9]{10}$/.test(cleanPhone)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Enter a valid 10-digit phone number'
+      });
+    }
+
+    if (typeof password !== 'string' || password.length < 8) {
+      return res.status(400).json({
+        success: false,
+        message: 'Password must contain at least 8 characters'
+      });
+    }
+
+    const existingRequest = await RescuerRequest.findOne({
+      userId: cleanUserId
+    });
+
+    if (existingRequest) {
+      return res.status(409).json({
+        success: false,
+        message: 'This User ID has already been registered'
+      });
+    }
+
+    const passwordHash = await bcrypt.hash(password, 12);
+
+    const newRequest = await RescuerRequest.create({
+      name: cleanName,
+      userId: cleanUserId,
+      phone: cleanPhone,
+      passwordHash,
+      status: 'PENDING'
+    });
+
+    console.log(
+      `New rescuer registration request: ${cleanUserId}`
+    );
+
+    return res.status(201).json({
+      success: true,
+      message: 'Registration request sent successfully. Wait for Admin approval.',
+      request: {
+        id: newRequest._id,
+        name: newRequest.name,
+        userId: newRequest.userId,
+        status: newRequest.status,
+        requestedAt: newRequest.requestedAt
+      }
+    });
+
+  } catch (error) {
+    console.error('Rescuer registration error:', error);
+
+    if (error.code === 11000) {
+      return res.status(409).json({
+        success: false,
+        message: 'This User ID is already registered'
+      });
+    }
+
+    return res.status(500).json({
+      success: false,
+      message: 'Unable to submit registration request'
+    });
+  }
+});
+
+// ============================================
+// ADMIN - RESCUER REGISTRATION REQUESTS
+// ============================================
+
+// GET all rescuer registration requests
+app.get('/admin/rescuer-requests', async (req, res) => {
+  try {
+    const requests = await RescuerRequest.find()
+      .select('-passwordHash')
+      .sort({ requestedAt: -1 });
+
+    res.json({
+      success: true,
+      requests
+    });
+  } catch (error) {
+    console.error('Fetch rescuer requests error:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Unable to fetch rescuer requests'
+    });
+  }
+});
+
+// ACCEPT a pending rescuer registration request
+app.post('/admin/rescuer-requests/:id/accept', async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    if (!mongoose.isValidObjectId(id)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid request ID'
+      });
+    }
+
+    const request = await RescuerRequest.findOneAndUpdate(
+      { _id: id, status: 'PENDING' },
+      { $set: { status: 'ACCEPTED' } },
+      { new: true, runValidators: true }
+    );
+
+    if (!request) {
+      const existing = await RescuerRequest.findById(id);
+
+      if (!existing) {
+        return res.status(404).json({
+          success: false,
+          message: 'Registration request not found'
+        });
+      }
+
+      return res.status(400).json({
+        success: false,
+        message: `Request is already ${existing.status}`
+      });
+    }
+
+    // Add the approved rescuer to the existing in-memory list.
+    // The GET /rescuers route below also reloads approved users from MongoDB.
+    const alreadyExists = rescuers.some(
+      (rescuer) => rescuer.id === request.userId
+    );
+
+    if (!alreadyExists) {
+      rescuers.push({
+        id: request.userId,
+        name: request.name,
+        phone: request.phone
+      });
+    }
+
+    console.log(`Rescuer approved: ${request.userId}`);
+
+    return res.json({
+      success: true,
+      message: 'Rescuer approved successfully',
+      rescuer: {
+        id: request.userId,
+        name: request.name,
+        phone: request.phone
+      }
+    });
+  } catch (error) {
+    console.error('Accept rescuer error:', error);
+    return res.status(500).json({
+      success: false,
+      message: 'Unable to approve rescuer'
+    });
+  }
+});
+
+// DECLINE a pending rescuer registration request
+app.post('/admin/rescuer-requests/:id/decline', async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    if (!mongoose.isValidObjectId(id)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid request ID'
+      });
+    }
+
+    const request = await RescuerRequest.findOneAndUpdate(
+      { _id: id, status: 'PENDING' },
+      { $set: { status: 'DECLINED' } },
+      { new: true, runValidators: true }
+    );
+
+    if (!request) {
+      const existing = await RescuerRequest.findById(id);
+
+      if (!existing) {
+        return res.status(404).json({
+          success: false,
+          message: 'Registration request not found'
+        });
+      }
+
+      return res.status(400).json({
+        success: false,
+        message: `Request is already ${existing.status}`
+      });
+    }
+
+    console.log(`Rescuer request declined: ${request.userId}`);
+
+    return res.json({
+      success: true,
+      message: 'Rescuer request declined successfully'
+    });
+  } catch (error) {
+    console.error('Decline rescuer error:', error);
+    return res.status(500).json({
+      success: false,
+      message: 'Unable to decline rescuer request'
+    });
+  }
+});
+
+
+// ============================================
+// POST /rescuer/login
+// ONLY ADMIN APPROVED RESCUERS CAN LOGIN
+// ============================================
+
+app.post('/rescuer/login', async (req, res) => {
+  try {
+    const userId = String(req.body.userId || '')
+      .trim()
+      .toUpperCase();
+
+    const phone = String(req.body.phone || '').trim();
+
+    if (!userId || !phone) {
+      return res.status(400).json({
+        success: false,
+        message: 'Please enter User ID and phone number.'
+      });
+    }
+
+    const rescuer = await RescuerRequest.findOne({
+      userId: userId
+    });
+
+    if (!rescuer || rescuer.phone !== phone) {
+      return res.status(401).json({
+        success: false,
+        message: 'Invalid User ID or phone number.'
+      });
+    }
+
+    if (rescuer.status === 'PENDING') {
+      return res.status(403).json({
+        success: false,
+        message: 'Your account is waiting for Admin approval.'
+      });
+    }
+
+    if (rescuer.status !== 'ACCEPTED') {
+      return res.status(403).json({
+        success: false,
+        message: 'Your account has not been approved.'
+      });
+    }
+
+    console.log(`Rescuer login successful: ${rescuer.userId}`);
+
+    return res.status(200).json({
+      success: true,
+      message: 'Login successful!',
+      rescuer: {
+        id: rescuer.userId,
+        name: rescuer.name,
+        phone: rescuer.phone
+      }
+    });
+
+  } catch (error) {
+    console.error('Rescuer login error:', error);
+
+    return res.status(500).json({
+      success: false,
+      message: 'Unable to login. Please try again.'
+    });
+  }
+});
+
 
 // ============================================
 // POST /sos - RECEIVE EMERGENCY SOS
@@ -234,7 +569,7 @@ app.post('/sos', (req, res) => {
         longitude: decryptedLongitude,
         message: decryptedMessage,
         battery: decryptedBattery,
-        timestamp: decryptedTimestamp,
+        timestamp: decryptedTimestamp
       };
 
       console.log('Decrypted SOS');
@@ -282,7 +617,7 @@ app.post('/sos', (req, res) => {
   res.json({
     success: true,
     decrypted,
-    data: sosEntry,
+    data: sosEntry
   });
 });
 
@@ -327,13 +662,13 @@ app.post('/encrypt-test', (req, res) => {
       longitude: encryptAES256(longitude),
       message: encryptAES256(message),
       battery: encryptAES256(battery),
-      timestamp: encryptAES256(timestamp),
+      timestamp: encryptAES256(timestamp)
     },
     metadata: {
       compression: 'ollama-keyword-compression',
       encryption: 'AES-256',
-      version: '1.0',
-    },
+      version: '1.0'
+    }
   });
 });
 
@@ -349,8 +684,36 @@ app.get('/sos', (req, res) => {
 // GET /rescuers
 // ============================================
 
-app.get('/rescuers', (req, res) => {
-  res.json(rescuers);
+app.get('/rescuers', async (req, res) => {
+  try {
+    // Load all approved rescuers from MongoDB so they remain available
+    // after the backend restarts.
+    const approvedRequests = await RescuerRequest.find({
+      status: 'ACCEPTED'
+    }).select('name userId phone');
+
+    for (const request of approvedRequests) {
+      const exists = rescuers.some(
+        (rescuer) => rescuer.id === request.userId
+      );
+
+      if (!exists) {
+        rescuers.push({
+          id: request.userId,
+          name: request.name,
+          phone: request.phone
+        });
+      }
+    }
+
+    return res.json(rescuers);
+  } catch (error) {
+    console.error('Fetch rescuers error:', error);
+    return res.status(500).json({
+      success: false,
+      message: 'Unable to fetch rescuers'
+    });
+  }
 });
 
 // ============================================
@@ -420,13 +783,11 @@ app.post('/assign', (req, res) => {
     });
   }
 
-  // Assign emergency
   sosEntry.assignedRescuer = rescuerId;
   sosEntry.status = 'ASSIGNED';
 
   io.emit('sosAssigned', sosEntry);
 
-  // Automatically update rescuer availability
   updateRescuerAvailability(rescuerId);
 
   res.json({
@@ -513,7 +874,6 @@ app.post('/resolve', (req, res) => {
 
   io.emit('sosResolved', sosEntry);
 
-  // Recheck remaining assignments before making rescuer ONLINE
   if (assignedRescuerId) {
     updateRescuerAvailability(assignedRescuerId);
   }
@@ -617,7 +977,6 @@ app.post('/rescuer-location', (req, res) => {
   const cleanRescuerId = rescuerId.trim();
   const name = rescuerName || 'Unknown Rescuer';
 
-  // Register rescuer automatically
   let existingRescuer = rescuers.find(
     (rescuer) => rescuer.id === cleanRescuerId
   );
@@ -638,8 +997,6 @@ app.post('/rescuer-location', (req, res) => {
     existingRescuer.name = name;
   }
 
-  // Preserve BUSY status while active assignments exist.
-  // Do not let the frontend's periodic ONLINE update overwrite it.
   const activeAssignment = hasActiveAssignments(cleanRescuerId);
 
   const finalStatus = activeAssignment
@@ -652,7 +1009,7 @@ app.post('/rescuer-location', (req, res) => {
     latitude,
     longitude,
     status: finalStatus,
-    timestamp: timestamp || new Date().toISOString(),
+    timestamp: timestamp || new Date().toISOString()
   };
 
   console.log(
@@ -693,11 +1050,23 @@ app.use((err, req, res, next) => {
 });
 
 // ============================================
-// START SERVER
+// START SERVER AFTER DATABASE CONNECTION
 // ============================================
 
-const PORT = 5000;
+const PORT = process.env.PORT || 5000;
 
-server.listen(PORT, () => {
-  console.log(`Server running on http://localhost:${PORT}`);
-});
+async function startServer() {
+  try {
+    await connectDatabase();
+
+    server.listen(PORT, () => {
+      console.log(`Server running on http://localhost:${PORT}`);
+    });
+
+  } catch (error) {
+    console.error('Unable to start backend server.');
+    process.exit(1);
+  }
+}
+
+startServer();

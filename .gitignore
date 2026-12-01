@@ -1,2 +1,24 @@
-node_modules
+# Dependencies
+node_modules/
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# Frontend environment
+host-dashboard/.env.local
+
+# Build files
+dist/
+build/
+
+node_modules/
+.env
+.env.*
+!.env.example
+
+dist/
+build/
+
 host-dashboard/.env.local
