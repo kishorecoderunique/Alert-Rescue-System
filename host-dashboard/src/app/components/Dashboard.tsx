@@ -1,5 +1,6 @@
 
 import { FC, useState, useEffect } from "react";
+import { useNavigate } from "react-router";
 
 import { Sidebar } from "./Sidebar";
 import { TopHeader } from "./TopHeader";
@@ -28,6 +29,16 @@ interface SOSNotification {
 }
 
 export const Dashboard: FC = () => {
+  const navigate = useNavigate();
+
+  // ============================================
+  // ADMIN LOGOUT
+  // ============================================
+
+  const handleAdminLogout = () => {
+    navigate("/", { replace: true });
+  };
+
   const [activeTab, setActiveTab] = useState("Dashboard");
 
   const [alerts, setAlerts] = useState<SOSAlert[]>([]);
@@ -472,7 +483,12 @@ export const Dashboard: FC = () => {
         );
 
       case "Settings":
-        return <SettingsView backendStatus={backendStatus} />;
+        return (
+          <SettingsView
+            backendStatus={backendStatus}
+            onLogout={handleAdminLogout}
+          />
+        );
 
       default:
         return (
